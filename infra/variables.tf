@@ -23,24 +23,26 @@ variable "schedule_timezone" {
 
 variable "scraper_username" {
   type        = string
+  default     = null
   sensitive   = true
-  description = "Username for target site scraper."
+  description = "Username for target site scraper (fallback when scraper_username_ssm_param is not set)."
 }
 
 variable "scraper_password" {
   type        = string
+  default     = null
   sensitive   = true
-  description = "Password for target site scraper."
+  description = "Password for target site scraper (fallback when scraper_password_ssm_param is not set)."
 }
 
-variable "role_arn" {
+variable "scraper_username_ssm_param" {
   type        = string
   default     = null
-  description = "IAM Role ARN, configurable via TF_VAR_role_arn or AWS_ROLE_ARN."
+  description = "Optional SSM Parameter Store name containing the scraper username (e.g., /json-change-monitor/dualis_username)."
 }
 
-variable "state_bucket_name" {
+variable "scraper_password_ssm_param" {
   type        = string
   default     = null
-  description = "S3 state bucket name, configurable via TF_VAR_state_bucket_name or STATE_BUCKET_NAME."
+  description = "Optional SSM Parameter Store SecureString name containing the scraper password (e.g., /json-change-monitor/dualis_password)."
 }

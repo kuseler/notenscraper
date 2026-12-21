@@ -1,246 +1,78 @@
 import difflib
 import json
+import logging
 import os
-import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-import boto3
-import requests
-from bs4 import BeautifulSoup
+from datetime import UTC, datetime
+
+from scraper import parse_grades_overview, parse_result_details, scrape_grades
 
 try:
     from dotenv import load_dotenv
+
     load_dotenv(override=True)
 except ImportError:
     pass
 
-BASE_URL = "https://dualis.dhbw.de/scripts/mgrqispi.dll"
+__all__ = [
+    "build_readable_change_summary",
+    "lambda_handler",
+    "main",
+    "parse_grades_overview",
+    "parse_result_details",
+    "scrape_grades",
+]
 
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36 Edg/154.0.0.0',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-    'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8,en-US;q=0.7',
-    'Origin': 'https://dualis.dhbw.de',
-    'Referer': 'https://dualis.dhbw.de/',
-}
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
-# Network timeouts: (connect timeout, read timeout)
-REQUEST_TIMEOUT = (5, 15)
 _MISSING = object()
-_IMPORTANT_CHANGE_PATHS = (".grade:", ".status:", ".credits:", ".partial_results")
+_IMPORTANT_CHANGE_PATHS = (".grade:", ".status:", ".credits:", ".partial_results", "gpa.")
+_SNS_MAX_BYTES = 240_000
+_DIFF_TRUNCATION_SUFFIX = "\n... [Rohdiff gekürzt, um SNS-Größenlimit einzuhalten]"
+_MESSAGE_TRUNCATION_SUFFIX = "\n... [Nachricht gekürzt, um SNS-Größenlimit einzuhalten]"
 
 
-def parse_result_details(html: str) -> list:
-    """Extrahiert Teilleistungen/Prüfungsergebnisse aus der RESULTDETAILS-Popup-Seite."""
-    soup = BeautifulSoup(html, 'html.parser')
-    table = soup.find('table', class_='tb')
-    if not table:
-        return []
+def _get_ssm_parameter(name: str, ssm_client=None) -> str:
+    if ssm_client is None:
+        import boto3
 
-    partial_results = []
-    current_attempt = ""
-    current_unit = ""
-
-    for tr in table.find_all('tr'):
-        # Versuch-Ebene (z.B. Versuch 1, Versuch 2)
-        td_lvl1 = tr.find('td', class_='level01')
-        if td_lvl1 and 'Versuch' in td_lvl1.get_text():
-            current_attempt = ' '.join(td_lvl1.get_text().split())
-            continue
-
-        # Untereinheit oder Modulabschlussleistung (level02)
-        td_lvl2 = tr.find('td', class_='level02')
-        if td_lvl2:
-            txt = ' '.join(td_lvl2.get_text().split())
-            if not 'Gesamt' in txt and txt:
-                current_unit = txt
-            continue
-
-        # Datenzeile mit Teilleistung
-        tbdata_tds = tr.find_all('td', class_='tbdata')
-        if len(tbdata_tds) >= 4:
-            semester = tbdata_tds[0].get_text(strip=True)
-            exam_name = tbdata_tds[1].get_text(strip=True)
-            date = tbdata_tds[2].get_text(strip=True)
-            grade = tbdata_tds[3].get_text(strip=True)
-
-            status = ""
-            for extra_td in tbdata_tds[4:]:
-                img = extra_td.find('img')
-                if img:
-                    status = img.get('alt') or img.get('title') or ""
-                    if status:
-                        break
-                elif extra_td.get_text(strip=True):
-                    status = extra_td.get_text(strip=True)
-                    break
-
-            if exam_name or grade:
-                entry = {
-                    "attempt": current_attempt,
-                    "unit": current_unit,
-                    "exam": exam_name,
-                    "semester": semester,
-                    "date": date,
-                    "grade": grade
-                }
-                if status:
-                    entry["status"] = status
-                partial_results.append(entry)
-
-    return partial_results
+        ssm_client = boto3.client("ssm")
+    response = ssm_client.get_parameter(Name=name, WithDecryption=True)
+    return response["Parameter"]["Value"]
 
 
-def scrape_grades() -> dict:
-    username = os.environ.get('SCRAPER_USERNAME') or os.environ.get('USER')
-    password = os.environ.get('SCRAPER_PASSWORD') or os.environ.get('PASS')
+def _resolve_credentials(ssm_client=None) -> tuple[str, str]:
+    username_param = os.environ.get("SCRAPER_USERNAME_SSM_PARAM")
+    password_param = os.environ.get("SCRAPER_PASSWORD_SSM_PARAM")
+
+    if (username_param or password_param) and ssm_client is None:
+        import boto3
+
+        ssm_client = boto3.client("ssm")
+
+    username = (
+        _get_ssm_parameter(username_param, ssm_client=ssm_client)
+        if username_param
+        else os.environ.get("SCRAPER_USERNAME")
+    )
+    password = (
+        _get_ssm_parameter(password_param, ssm_client=ssm_client)
+        if password_param
+        else os.environ.get("SCRAPER_PASSWORD")
+    )
 
     if not username or not password:
-        raise ValueError("SCRAPER_USERNAME (or USER) and SCRAPER_PASSWORD (or PASS) environment variables must be set.")
-
-    payload = {
-        'usrname': username,
-        'pass': password,
-        'APPNAME': 'CampusNet',
-        'PRGNAME': 'LOGINCHECK',
-        'ARGUMENTS': 'clino,usrname,pass,menuno,menu_type,browser,platform',
-        'clino': '000000000000001',
-        'menuno': '000324',
-        'menu_type': 'classic',
-        'browser': '',
-        'platform': ''
-    }
-
-    with requests.Session() as session:
-        # 1. Login
-        login_response = session.post(
-            BASE_URL,
-            headers=HEADERS,
-            data=payload,
-            allow_redirects=False,
-            timeout=REQUEST_TIMEOUT
+        raise ValueError(
+            "Scraper credentials are not configured. Set SCRAPER_USERNAME/SCRAPER_PASSWORD "
+            "or SCRAPER_USERNAME_SSM_PARAM/SCRAPER_PASSWORD_SSM_PARAM."
         )
-        refresh_header = login_response.headers.get('REFRESH') or login_response.headers.get('refresh', '')
-        match = re.search(r'ARGUMENTS=([^,]+)', refresh_header)
 
-        if not match:
-            raise RuntimeError(f"Login failed (HTTP {login_response.status_code}). Check your credentials.")
-
-        session_arg = match.group(1)
-
-        # 2. MLSSTART
-        mls_url = f"{BASE_URL}?APPNAME=CampusNet&PRGNAME=MLSSTART&ARGUMENTS={session_arg},-N000019,"
-        session.get(mls_url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-
-        # 3. STUDENT_RESULT (Leistungsübersicht)
-        grades_url = (
-            f"{BASE_URL}?APPNAME=CampusNet&PRGNAME=STUDENT_RESULT"
-            f"&ARGUMENTS={session_arg},-N000310,-N0,-N000000000000000,-N000000000000000,-N000000000000000,-N0,-N000000000000000"
-        )
-        grades_response = session.get(grades_url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-        grades_response.encoding = 'utf-8'
-
-        # 4. Parse Module und Detail-Links
-        soup = BeautifulSoup(grades_response.text, 'html.parser')
-
-        modules = []
-        detail_urls = {}
-        current_category = ""
-
-        for row in soup.find_all('tr'):
-            cells = [td.get_text(strip=True) for td in row.find_all('td')]
-            if not cells:
-                continue
-
-            # Kategorie-Überschrift
-            if len(cells) >= 1 and cells[0] and all(c == '' for c in cells[1:]):
-                current_category = cells[0]
-            # Modulzeile
-            elif len(cells) >= 5 and re.match(r'^[A-Z0-9_]{3,}$', cells[0]):
-                mod_id = cells[0]
-                td_name = row.find_all('td')[1]
-
-                # Popup-URL für Teilleistungen suchen
-                link = td_name.find('a')
-                if link:
-                    onclick = link.get('onclick', '')
-                    m = re.search(r"dl_popUp\('([^']+)'", onclick)
-                    if m:
-                        detail_urls[mod_id] = "https://dualis.dhbw.de" + m.group(1)
-
-                # Status auslesen: bevorzugt img alt/title (z.B. 'Bestanden', 'Offen'), sonst Text
-                tds = row.find_all('td')
-                status = ""
-                if len(tds) > 5:
-                    status_img = tds[5].find('img')
-                    if status_img:
-                        status = status_img.get('alt') or status_img.get('title') or ""
-                    if not status:
-                        status = tds[5].get_text(strip=True)
-
-                if not status:
-                    for td in tds[4:]:
-                        img = td.find('img')
-                        if img:
-                            status = img.get('alt') or img.get('title') or ""
-                            if status:
-                                break
-
-                modules.append({
-                    "id": mod_id,
-                    "name": cells[1],
-                    "category": current_category,
-                    "date": cells[2] if len(cells) > 2 else "",
-                    "credits": cells[3] if len(cells) > 3 else "",
-                    "grade": cells[4] if len(cells) > 4 else "",
-                    "status": status,
-                    "partial_results": []
-                })
-
-        # 5. Teilleistungen parallel abrufen
-        def fetch_detail(item):
-            m_id, url = item
-            try:
-                res = session.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-                res.encoding = 'utf-8'
-                return m_id, parse_result_details(res.text)
-            except Exception:
-                return m_id, []
-
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            details_results = dict(executor.map(fetch_detail, detail_urls.items()))
-
-        for mod in modules:
-            if mod["id"] in details_results:
-                mod["partial_results"] = details_results[mod["id"]]
-
-        # GPA auslesen
-        gpa = {}
-        for th in soup.find_all('th', class_='tbsubhead'):
-            text = th.get_text(strip=True)
-            if 'GPA' in text:
-                next_th = th.find_next_sibling('th')
-                if next_th:
-                    key = 'gesamt' if 'Gesamt' in text else 'hauptfach'
-                    gpa[key] = next_th.get_text(strip=True)
-
-        # Credits auslesen
-        credits_info = {}
-        page_text = soup.get_text()
-        req_match = re.search(r'Erforderliche Credits[^\d]+([\d,]+)', page_text)
-        if req_match:
-            credits_info["required"] = req_match.group(1)
-
-        # Non-deterministic fields excluded, deterministic dictionary
-        return {
-            "credits": credits_info,
-            "gpa": gpa,
-            "modules": modules
-        }
+    return username, password
 
 
-def _is_empty_equivalent(value):
+def _is_empty_equivalent(value) -> bool:
     if value is None:
         return True
     if isinstance(value, str):
@@ -250,7 +82,84 @@ def _is_empty_equivalent(value):
     return False
 
 
-def _summarize_json_changes(previous, current, path=""):
+def _normalize_for_comparison(value):
+    if isinstance(value, dict):
+        normalized = {}
+        for key, val in value.items():
+            norm_val = _normalize_for_comparison(val)
+            if not _is_empty_equivalent(norm_val):
+                normalized[key] = norm_val
+        return normalized
+    if isinstance(value, list):
+        return [_normalize_for_comparison(item) for item in value]
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
+def _build_list_key_maps(previous: list, current: list):
+    """Return (prev_map, curr_map) when list elements can be matched stably by identity."""
+    combined = previous + current
+    if not combined or not all(isinstance(item, dict) for item in combined):
+        return None, None
+
+    # Case 1: Modules or other records with unique non-empty string "id"
+    if all(isinstance(item.get("id"), str) and item["id"].strip() for item in combined):
+        prev_keys = [item["id"].strip() for item in previous]
+        curr_keys = [item["id"].strip() for item in current]
+        if len(prev_keys) == len(set(prev_keys)) and len(curr_keys) == len(set(curr_keys)):
+
+            def _format_id_label(item_id: str, item: dict) -> str:
+                name = item.get("name")
+                if isinstance(name, str) and name.strip():
+                    return f"{item_id} ({name.strip()})"
+                return item_id
+
+            prev_map = {
+                item["id"].strip(): (_format_id_label(item["id"].strip(), item), item)
+                for item in previous
+            }
+            curr_map = {
+                item["id"].strip(): (_format_id_label(item["id"].strip(), item), item)
+                for item in current
+            }
+            return prev_map, curr_map
+
+    # Case 2: Partial exam results with unique (attempt, unit, exam, semester) identity
+    identity_fields = ("attempt", "unit", "exam", "semester")
+    if all(any(field in item for field in ("exam", "unit", "attempt")) for item in combined):
+
+        def _partial_key(item: dict) -> tuple[str, ...]:
+            return tuple(
+                item[field].strip() if isinstance(item.get(field), str) else str(item.get(field) or "")
+                for field in identity_fields
+            )
+
+        prev_keys = [_partial_key(item) for item in previous]
+        curr_keys = [_partial_key(item) for item in current]
+        if (
+            all(any(key) for key in prev_keys + curr_keys)
+            and len(prev_keys) == len(set(prev_keys))
+            and len(curr_keys) == len(set(curr_keys))
+        ):
+
+            def _format_partial_label(key: tuple[str, ...], item: dict) -> str:
+                exam = item.get("exam")
+                if isinstance(exam, str) and exam.strip():
+                    return exam.strip()
+                unit = item.get("unit")
+                if isinstance(unit, str) and unit.strip():
+                    return unit.strip()
+                return " | ".join(part for part in key if part)
+
+            prev_map = {key: (_format_partial_label(key, item), item) for key, item in zip(prev_keys, previous)}
+            curr_map = {key: (_format_partial_label(key, item), item) for key, item in zip(curr_keys, current)}
+            return prev_map, curr_map
+
+    return None, None
+
+
+def _summarize_json_changes(previous, current, path="") -> list[str]:
     if isinstance(previous, dict) and isinstance(current, dict):
         changes = []
         for key in sorted(set(previous.keys()) | set(current.keys())):
@@ -262,6 +171,18 @@ def _summarize_json_changes(previous, current, path=""):
 
     if isinstance(previous, list) and isinstance(current, list):
         changes = []
+        prev_map, curr_map = _build_list_key_maps(previous, current)
+        if prev_map is not None and curr_map is not None:
+            for key in sorted(set(prev_map.keys()) | set(curr_map.keys())):
+                prev_entry = prev_map.get(key)
+                curr_entry = curr_map.get(key)
+                label = curr_entry[0] if curr_entry is not None else prev_entry[0]
+                prev_val = prev_entry[1] if prev_entry is not None else _MISSING
+                curr_val = curr_entry[1] if curr_entry is not None else _MISSING
+                child_path = f"{path}[{label}]"
+                changes.extend(_summarize_json_changes(prev_val, curr_val, child_path))
+            return changes
+
         max_len = max(len(previous), len(current))
         for idx in range(max_len):
             prev_val = previous[idx] if idx < len(previous) else _MISSING
@@ -299,108 +220,161 @@ def build_readable_change_summary(previous_json: str, current_json: str, max_lin
 
     if len(summary_lines) > max_lines:
         remaining = len(summary_lines) - max_lines
-        important_lines = [
-            line for line in summary_lines
-            if any(path_marker in line for path_marker in _IMPORTANT_CHANGE_PATHS)
-        ]
-        other_lines = [line for line in summary_lines if line not in important_lines]
+        important_lines = []
+        other_lines = []
+        for line in summary_lines:
+            if any(path_marker in line for path_marker in _IMPORTANT_CHANGE_PATHS):
+                important_lines.append(line)
+            else:
+                other_lines.append(line)
         prioritized = important_lines + other_lines
         summary_lines = prioritized[:max_lines] + [f"- … {remaining} weitere Änderung(en)"]
 
     return "Lesbare Zusammenfassung der JSON-Änderungen:\n" + "\n".join(summary_lines)
 
 
-def lambda_handler(event=None, context=None) -> str:
-    table_name = os.environ.get('TABLE_NAME')
-    if not table_name:
-        raise ValueError("TABLE_NAME environment variable is not set.")
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
-    topic_arn = os.environ.get('SNS_TOPIC_ARN')
 
-    dynamodb = boto3.resource('dynamodb')
-    table = dynamodb.Table(table_name)
-    sns = boto3.client('sns')
+def _format_sns_message(readable_summary: str, diff_text: str, max_bytes: int = _SNS_MAX_BYTES) -> str:
+    header = "Eine Änderung in den Dualis-Noten wurde festgestellt:\n\n"
+    if readable_summary:
+        prefix = f"{header}{readable_summary}\n\nRohdiff:\n"
+    else:
+        prefix = header
+
+    full_message = prefix + diff_text
+    if len(full_message.encode("utf-8")) <= max_bytes:
+        return full_message
+
+    prefix_bytes = len(prefix.encode("utf-8"))
+    diff_suffix_bytes = len(_DIFF_TRUNCATION_SUFFIX.encode("utf-8"))
+    available_for_diff = max_bytes - prefix_bytes - diff_suffix_bytes
+
+    if available_for_diff > 0:
+        return prefix + _truncate_utf8(diff_text, available_for_diff) + _DIFF_TRUNCATION_SUFFIX
+
+    # Fallback when even the readable summary exceeds the SNS payload limit
+    msg_suffix_bytes = len(_MESSAGE_TRUNCATION_SUFFIX.encode("utf-8"))
+    return _truncate_utf8(full_message, max(0, max_bytes - msg_suffix_bytes)) + _MESSAGE_TRUNCATION_SUFFIX
+
+
+def lambda_handler(
+    event=None,
+    context=None,
+    *,
+    dynamodb_table=None,
+    sns_client=None,
+    ssm_client=None,
+    scraper_fn=None,
+) -> str:
+    if dynamodb_table is None:
+        table_name = os.environ.get("TABLE_NAME")
+        if not table_name:
+            raise ValueError("TABLE_NAME environment variable is not set.")
+        import boto3
+
+        dynamodb = boto3.resource("dynamodb")
+        dynamodb_table = dynamodb.Table(table_name)
+
+    topic_arn = os.environ.get("SNS_TOPIC_ARN")
 
     # 1. Scrape current data
-    scraped_data = scrape_grades()
+    if scraper_fn is not None:
+        scraped_data = scraper_fn()
+    else:
+        username, password = _resolve_credentials(ssm_client=ssm_client)
+        scraped_data = scrape_grades(username=username, password=password)
+
     current_json = json.dumps(scraped_data, indent=2, sort_keys=True, ensure_ascii=False)
+    module_count = len(scraped_data.get("modules", [])) if isinstance(scraped_data, dict) else 0
+    logger.info("Scraped %d modules successfully.", module_count)
 
     # 2. Retrieve previous state from DynamoDB
-    response = table.get_item(Key={'id': 'latest_report'})
-    item = response.get('Item')
+    response = dynamodb_table.get_item(Key={"id": "latest_report"})
+    item = response.get("Item")
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
 
     # Case 1: First run - record initial state
-    if not item or 'report' not in item:
-        table.put_item(Item={
-            'id': 'latest_report',
-            'report': current_json,
-            'updated_at': now_iso
+    if not item or "report" not in item:
+        dynamodb_table.put_item(Item={
+            "id": "latest_report",
+            "report": current_json,
+            "updated_at": now_iso,
         })
+        logger.info("Initial report recorded in DynamoDB.")
         return "initial_run_recorded"
 
-    previous_json = item['report']
+    previous_json = item["report"]
 
-    # Case 2: Identical content - unchanged
+    # Case 2: Identical content (raw or semantic) - unchanged
     if previous_json == current_json:
+        logger.info("Report unchanged (exact match).")
         return "unchanged"
 
-    # Case 3: Diff detected - compute unified diff
-    diff_lines = list(difflib.unified_diff(
-        previous_json.splitlines(keepends=True),
-        current_json.splitlines(keepends=True),
-        fromfile='previous_report',
-        tofile='current_report',
-    ))
+    try:
+        previous_data = json.loads(previous_json)
+    except json.JSONDecodeError:
+        previous_data = None
 
-    if not diff_lines:
+    if previous_data is not None and _normalize_for_comparison(previous_data) == _normalize_for_comparison(scraped_data):
+        logger.info("Report unchanged (only empty-equivalent or whitespace differences).")
         return "unchanged"
 
-    diff_text = ''.join(diff_lines)
+    # Case 3: Diff detected - compute unified diff and readable summary
+    diff_text = "".join(
+        difflib.unified_diff(
+            previous_json.splitlines(keepends=True),
+            current_json.splitlines(keepends=True),
+            fromfile="previous_report",
+            tofile="current_report",
+        )
+    )
+
     readable_summary = build_readable_change_summary(previous_json, current_json)
-    message = f"Eine Änderung in den Dualis-Noten wurde festgestellt:\n\n{diff_text}"
-    if readable_summary:
-        message = (
-            "Eine Änderung in den Dualis-Noten wurde festgestellt:\n\n"
-            f"{readable_summary}\n\n"
-            "Rohdiff:\n"
-            f"{diff_text}"
-        )
+    message = _format_sns_message(readable_summary, diff_text)
 
-    # Publish diff to SNS
+    # Publish diff to SNS before updating state so failed notifications are not lost
     if topic_arn:
-        sns.publish(
+        if sns_client is None:
+            import boto3
+
+            sns_client = boto3.client("sns")
+        sns_client.publish(
             TopicArn=topic_arn,
-            Subject='Dualis Notenänderung erkannt!',
-            Message=message
+            Subject="Dualis Notenänderung erkannt!",
+            Message=message,
         )
+        logger.info("Published grade change notification to SNS.")
+    else:
+        logger.warning("SNS_TOPIC_ARN is not set; skipping notification for detected diff.")
 
     # Save updated report to DynamoDB
-    table.put_item(Item={
-        'id': 'latest_report',
-        'report': current_json,
-        'updated_at': now_iso
+    dynamodb_table.put_item(Item={
+        "id": "latest_report",
+        "report": current_json,
+        "updated_at": now_iso,
     })
+    logger.info("Updated report saved to DynamoDB.")
 
     return "diff_detected"
 
 
 def main():
-    if "TABLE_NAME" in os.environ:
-        try:
-            result = lambda_handler()
-            print(result)
-        except Exception as e:
-            print(json.dumps({"error": str(e)}, indent=2), file=sys.stderr)
-            sys.exit(1)
-    else:
-        try:
+    try:
+        if "TABLE_NAME" in os.environ:
+            print(lambda_handler())
+        else:
             data = scrape_grades()
             print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
-        except Exception as e:
-            print(json.dumps({"error": str(e)}, indent=2), file=sys.stderr)
-            sys.exit(1)
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"error": str(e)}, indent=2), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
