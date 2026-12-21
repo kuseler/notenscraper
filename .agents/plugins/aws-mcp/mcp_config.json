@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "aws-mcp": {
+      "url": "https://aws-mcp.eu-central-1.api.aws/mcp?oauth=initialize"
+    }
+  }
+}
