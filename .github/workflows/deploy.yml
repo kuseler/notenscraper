@@ -5,13 +5,18 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   id-token: write
   contents: read
 
 jobs:
-  deploy:
+  test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -21,9 +26,82 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            src/requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install -r requirements-dev.txt ruff
+
+      - name: Lint Python code
+        run: ruff check src tests
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.14
+
+      - name: Check OpenTofu formatting
+        run: tofu fmt -check -recursive bootstrap infra
+
+      - name: Validate bootstrap configuration
+        run: |
+          tofu -chdir=bootstrap init -backend=false
+          tofu -chdir=bootstrap validate
+
+      - name: Validate infra configuration
+        run: |
+          tofu -chdir=infra init -backend=false
+          tofu -chdir=infra validate
+
+  deploy:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || (github.ref == 'refs/heads/main' && github.event_name == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether deployable files changed
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -qE '^(src/|infra/|\.github/workflows/deploy\.yml$)'; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "No changes in src/, infra/, or deploy.yml; skipping AWS deployment."
+          fi
+
+      - name: Set up Python
+        if: steps.changes.outputs.deploy == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: src/requirements.txt
 
       - name: Build Lambda Dependency Layer
+        if: steps.changes.outputs.deploy == 'true'
         run: |
+          rm -rf infra/build_layer
           mkdir -p infra/build_layer/python
           python3 -m pip install \
             --platform manylinux2014_x86_64 \
@@ -31,21 +109,24 @@ jobs:
             --implementation cp \
             --python-version 3.12 \
             --only-binary=:all: \
-            --upgrade \
             -r src/requirements.txt
+          find infra/build_layer -exec touch -d '2026-01-01T00:00:00Z' {} +
 
       - name: Set up OpenTofu
+        if: steps.changes.outputs.deploy == 'true'
         uses: opentofu/setup-opentofu@v1
         with:
-          tofu_version: 1.8.0
+          tofu_version: 1.11.14
 
       - name: Configure AWS Credentials (OIDC)
+        if: steps.changes.outputs.deploy == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN || secrets.ROLE_ARN || vars.ROLE_ARN }}
           aws-region: eu-central-1
 
       - name: OpenTofu Init
+        if: steps.changes.outputs.deploy == 'true'
         run: |
           if [ -n "$STATE_BUCKET_NAME" ]; then
             tofu -chdir=infra init -backend-config="bucket=$STATE_BUCKET_NAME"
@@ -56,20 +137,21 @@ jobs:
           STATE_BUCKET_NAME: ${{ secrets.STATE_BUCKET_NAME || vars.STATE_BUCKET_NAME || secrets.BUCKET_NAME || vars.BUCKET_NAME }}
 
       - name: OpenTofu Plan
+        if: steps.changes.outputs.deploy == 'true'
         run: tofu -chdir=infra plan -no-color
         env:
           TF_VAR_notification_email: ${{ secrets.NOTIFICATION_EMAIL || vars.NOTIFICATION_EMAIL }}
           TF_VAR_scraper_username: ${{ secrets.SCRAPER_USERNAME || vars.SCRAPER_USERNAME }}
           TF_VAR_scraper_password: ${{ secrets.SCRAPER_PASSWORD }}
-          TF_VAR_role_arn: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN || secrets.ROLE_ARN || vars.ROLE_ARN }}
-          TF_VAR_state_bucket_name: ${{ secrets.STATE_BUCKET_NAME || vars.STATE_BUCKET_NAME || secrets.BUCKET_NAME || vars.BUCKET_NAME }}
+          TF_VAR_scraper_username_ssm_param: ${{ secrets.SCRAPER_USERNAME_SSM_PARAM || vars.SCRAPER_USERNAME_SSM_PARAM }}
+          TF_VAR_scraper_password_ssm_param: ${{ secrets.SCRAPER_PASSWORD_SSM_PARAM || vars.SCRAPER_PASSWORD_SSM_PARAM }}
 
       - name: OpenTofu Apply
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: steps.changes.outputs.deploy == 'true'
         run: tofu -chdir=infra apply -auto-approve
         env:
           TF_VAR_notification_email: ${{ secrets.NOTIFICATION_EMAIL || vars.NOTIFICATION_EMAIL }}
           TF_VAR_scraper_username: ${{ secrets.SCRAPER_USERNAME || vars.SCRAPER_USERNAME }}
           TF_VAR_scraper_password: ${{ secrets.SCRAPER_PASSWORD }}
-          TF_VAR_role_arn: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN || secrets.ROLE_ARN || vars.ROLE_ARN }}
-          TF_VAR_state_bucket_name: ${{ secrets.STATE_BUCKET_NAME || vars.STATE_BUCKET_NAME || secrets.BUCKET_NAME || vars.BUCKET_NAME }}
+          TF_VAR_scraper_username_ssm_param: ${{ secrets.SCRAPER_USERNAME_SSM_PARAM || vars.SCRAPER_USERNAME_SSM_PARAM }}
+          TF_VAR_scraper_password_ssm_param: ${{ secrets.SCRAPER_PASSWORD_SSM_PARAM || vars.SCRAPER_PASSWORD_SSM_PARAM }}
